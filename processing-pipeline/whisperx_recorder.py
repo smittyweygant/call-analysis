@@ -1381,8 +1381,9 @@ def process_recording(state: dict):
     
     # Run WhisperX transcription
     diarize = state.get('diarize', get_diarize_setting())
-    run_whisperx(audio_file, paths['transcript_dir'], diarize=diarize)
-    
+    if not run_whisperx(audio_file, paths['transcript_dir'], diarize=diarize):
+        return False
+
     print(f"✅ Transcription complete: {paths['transcript_dir']}")
     return True
 
@@ -1395,6 +1396,11 @@ def run_whisperx(audio_file: str, output_dir: str, diarize: bool = None):
         audio_file: Path to the audio file
         output_dir: Directory to save transcript files
         diarize: Enable speaker diarization (default: use saved setting)
+
+    Returns:
+        True if WhisperX exited 0 and wrote a .txt transcript, else False.
+        On failure, the exit code and the tail of WhisperX's stderr are
+        logged and printed to stderr.
     """
     if diarize is None:
         diarize = get_diarize_setting()
@@ -1422,8 +1428,23 @@ def run_whisperx(audio_file: str, output_dir: str, diarize: bool = None):
     
     if diarize:
         cmd.extend(['--diarize', '--hf_token', resolve_secret(HF_TOKEN)])
-    
-    subprocess.run(cmd)
+
+    # stdout (the transcript lines) streams to the terminal as before. stderr
+    # is captured so a crash can be logged: the background process has no
+    # terminal, and an ignored failure looks like a finished job.
+    result = subprocess.run(cmd, stderr=subprocess.PIPE, text=True)
+    transcript_produced = bool(list(Path(output_dir).glob('*.txt')))
+    if result.returncode == 0 and transcript_produced:
+        return True
+
+    stderr_tail = '\n'.join((result.stderr or '').strip().splitlines()[-20:])
+    if result.returncode != 0:
+        reason = f"WhisperX exited {result.returncode}"
+    else:
+        reason = "WhisperX exited 0 but wrote no .txt transcript"
+    logger.error(f"{reason} for {audio_file}\n{stderr_tail}")
+    print(f"ERROR: {reason}\n{stderr_tail}", file=sys.stderr)
+    return False
 
 
 # ─── LLM Analysis ─────────────────────────────────────────────────
@@ -2198,7 +2219,9 @@ def process_existing_video(
     
     # Run WhisperX transcription
     print()
-    run_whisperx(audio_file, paths['transcript_dir'], diarize=diarize)
+    if not run_whisperx(audio_file, paths['transcript_dir'], diarize=diarize):
+        print(f"⚠️  Audio kept for a retry: {audio_file}", file=sys.stderr)
+        return False
 
     # Delete the extracted audio if configured to and transcription actually
     # produced a transcript - never delete audio for a failed run.
@@ -2344,7 +2367,10 @@ def run_background_processing(bg_state_json: str):
         
         # Run WhisperX transcription
         logger.info("Starting WhisperX transcription...")
-        run_whisperx(audio_file, paths['transcript_dir'], diarize=diarize)
+        if not run_whisperx(audio_file, paths['transcript_dir'], diarize=diarize):
+            logger.error(f"Transcription failed; audio kept for a retry: {audio_file}")
+            notify("Processing Error", f"Transcription failed for: {title}")
+            return False
         logger.info("WhisperX transcription complete")
 
         # Delete the extracted audio if configured to and transcription
